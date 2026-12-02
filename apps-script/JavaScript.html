@@ -1119,6 +1119,10 @@
 
   let proposeBid = null;
   let proposeGen = 0;
+  let rfpReadTimer;
+  let rfpReadSequence = 0;
+  let rfpReviewSequence = 0;
+  const exampleFiles = new Map();
   let proposePerfList = [];
   let uploadedDocs = [];            // 브라우저 메모리에만 있는 올린 파일
   let hwpJobs = [];                 // 변환 중이거나 실패한 HWP (재시도·취소용)
@@ -1130,10 +1134,13 @@
   let rfpQualifications = [];
   const selectedPerf = new Set();
   const selectedHR = new Set();
+  const suggestedRoles = new Map();
 
   function openPropose(bid) {
     proposeBid = bid;
     proposeGen++;
+    clearTimeout(rfpReadTimer);
+    document.getElementById("rfp-review").replaceChildren();
     proposePerfList = [];
     uploadedDocs = [];
     proposePack = null;
@@ -1142,6 +1149,7 @@
     rfpQualifications = [];
     selectedPerf.clear();
     selectedHR.clear();
+    suggestedRoles.clear();
 
     switchTab('propose');
 
@@ -1269,13 +1277,14 @@
     list.className = 'target-list';
     list.innerHTML = uploadedDocs.map(function (u, i) {
       const size = (u.size / 1024).toFixed(0) + 'KB';
+      const download = '<button type="button" data-download="' + i + '" class="target-src">다운로드</button>';
       const del = '<button type="button" class="target-del" data-del="' + i + '" ' +
                   'title="목록에서 빼기" aria-label="빼기">✕</button>';
       if (!u.fillable) {
         return '<div class="target-row readonly">' +
           '<span class="target-mark">읽기만</span>' +
           '<span class="target-name">' + escapeHtml(u.name) + '</span>' +
-          '<span class="target-size">' + size + '</span>' + del +
+          '<span class="target-size">' + size + '</span>' + download + del +
         '</div>';
       }
       const conv = u.conversion;
@@ -1288,7 +1297,7 @@
       return '<label class="target-row">' +
         '<input type="checkbox" data-idx="' + i + '"' + (u.checked ? ' checked' : '') + '>' +
         '<span class="target-name">' + escapeHtml(u.name) + '</span>' + convMeta +
-        '<span class="target-size">' + size + '</span>' + src + del +
+        '<span class="target-size">' + size + '</span>' + download + src + del +
       '</label>' + convWarn;
     }).join('');
     status.appendChild(list);
@@ -1309,6 +1318,13 @@
       });
     });
 
+    list.querySelectorAll('[data-download]').forEach(function (button) {
+      button.addEventListener('click', function(event) {
+        event.preventDefault();
+        const doc = uploadedDocs[Number(button.dataset.download)];
+        if (doc) downloadBase64(doc.name, doc.dataBase64);
+      });
+    });
     list.querySelectorAll('[data-src]').forEach(function (b) {
       b.addEventListener('click', function (event) {
         event.preventDefault(); event.stopPropagation();
@@ -1324,6 +1340,7 @@
       hwpJobs.forEach(function (job) { if (job.controller) job.controller.abort(); });
       hwpJobs = [];
       uploadedDocs = [];
+      scheduleRfpRead();
       document.getElementById('upload-log').innerHTML = '';
       document.getElementById('step-qual').style.display = 'none';
       document.getElementById('step-forms').style.display = 'none';
@@ -1347,10 +1364,13 @@
       }
       return '<div class="hwp-job failed" role="alert"><b>' + escapeHtml(job.file.name) + '</b>' +
         '<span>' + escapeHtml(job.error) + '</span><span class="hwp-action">' + escapeHtml(job.action) + '</span>' +
-        '<span class="hwp-btns"><button type="button" class="btn-ghost" data-job-retry="' + job.id + '">다시 시도</button>' +
+        '<span class="hwp-btns"><button type="button" class="btn-ghost" data-job-download="' + job.id + '">원본 다운로드</button><button type="button" class="btn-ghost" data-job-retry="' + job.id + '">다시 시도</button>' +
         '<button type="button" class="btn-ghost" data-job-close="' + job.id + '">닫기</button></span></div>';
     }).join('');
     const find = function (attr, el) { return hwpJobs.filter(function (j) { return String(j.id) === el.getAttribute(attr); })[0]; };
+    box.querySelectorAll('[data-job-download]').forEach(function (b) {
+      b.addEventListener('click', function () { const job = find('data-job-download', b); if (job) saveFile(job.file); });
+    });
     box.querySelectorAll('[data-job-cancel]').forEach(function (b) {
       b.addEventListener('click', function () { const j = find('data-job-cancel', b); if (j && j.controller) j.controller.abort(); });
     });
@@ -1403,6 +1423,7 @@
     const gone = uploadedDocs[i];
     if (!gone) return;
     uploadedDocs.splice(i, 1);
+    scheduleRfpRead();
     clearUploadLog(gone.name);
     renderUploadList();
     renderProposeSelected();
@@ -1417,35 +1438,163 @@
     if (row) row.remove();
   }
 
+  function scheduleRfpRead() {
+    clearTimeout(rfpReadTimer);
+    suggestedRoles.clear();
+    rfpReadSequence++;
+    rfpReviewSequence++;
+    rfpBodyText = '';
+    rfpForms = [];
+    rfpQualifications = [];
+    document.getElementById('rfp-review').replaceChildren();
+    if (uploadedDocs.length) rfpReadTimer = setTimeout(readDocs, 500);
+  }
+
+  function buildRfpReview(docs) {
+    const panel = document.getElementById('rfp-review');
+    panel.replaceChildren();
+    if (docs.length < 2) return panel;
+    const section = document.createElement('section');
+    section.className = 'rfp-insight';
+    section.innerHTML = '<h3>제안요청서 개정 비교</h3>';
+    const actions = document.createElement('div');
+    actions.className = 'forms-actions';
+    const selects = ['기존본', '개정본'].map(function(label, index) {
+      const field = document.createElement('label');
+      field.textContent = label + ' ';
+      const select = document.createElement('select');
+      docs.forEach(function(doc,i) { select.add(new Option(doc.name, i)); });
+      select.selectedIndex = index ? docs.length-1 : 0;
+      field.appendChild(select);
+      actions.appendChild(field);
+      return select;
+    });
+    const output = document.createElement('div');
+    addAction(actions, 'btn-primary', '차이 비교', function() {
+      const [before, after] = selects.map(function(select) { return docs[Number(select.value)]; });
+      if (before === after) return toast('서로 다른 파일을 선택해 주세요.');
+      const run = ++rfpReviewSequence;
+      output.textContent = '두 문서의 본문을 비교하는 중…';
+      google.script.run.withSuccessHandler(function(report) {
+        if (!section.isConnected || run !== rfpReviewSequence) return;
+        output.innerHTML = '<h4>본문 변경률 ' + report.change + '% · 추가 ' + report.added +
+          '줄 · 삭제 ' + report.removed + '줄</h4>';
+        [['개정본에서 추가', report.newLines], ['기존본에서 삭제', report.oldLines]].forEach(function(group) {
+          const detail = document.createElement('details');
+          detail.open = true;
+          detail.innerHTML = '<summary>' + group[0] + '</summary><ul>' +
+            group[1].map(function(line) { return '<li>' + escapeHtml(line) + '</li>'; }).join('') + '</ul>';
+          if (group[1].length) output.appendChild(detail);
+        });
+        addAction(output, 'btn-ghost', '비교 보고서 PDF 다운로드', function() {
+          google.script.run.withSuccessHandler(function(pdf) {
+            if (section.isConnected && run === rfpReviewSequence) downloadBase64(pdf.name, pdf.dataBase64);
+          }).withFailureHandler(function(error) { toast(error.message); }).exportRfpComparisonPdf(report);
+        });
+      }).withFailureHandler(function(error) {
+        if (section.isConnected && run === rfpReviewSequence) output.textContent = error.message;
+      }).compareRfpVersions({before:toPayload(before),after:toPayload(after)});
+    });
+    section.append(actions,output);
+    panel.appendChild(section);
+    return panel;
+  }
+
+  function renderRfpSuggestions(panel, name, text) {
+    const section = document.createElement('section');
+    section.className = 'rfp-insight';
+    section.innerHTML = '<h3>수행실적·참여인력 추천</h3><p>추천을 불러오는 중…</p>';
+    panel.prepend(section);
+    google.script.run.withSuccessHandler(function(result) {
+      if (!section.isConnected) return;
+      const perf = result.matches;
+      const people = result.people;
+      section.querySelector('p').textContent = result.requirement
+        ? '경력 요건 · ' + result.requirement.text : '인력은 재직자 중 확인된 경력 순으로 표시합니다.';
+      function addChoices(parent, title, records, key, label, selection, setRole) {
+        const block = document.createElement('details');
+        block.open = true;
+        block.innerHTML = '<summary>' + title + ' ' + records.length + '건</summary>';
+        records.forEach(function(record) {
+          const row = document.createElement('label');
+          row.className = 'pick-row compact';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          const id = key(record);
+          checkbox.checked = selection.has(id) && (!setRole || suggestedRoles.get(id) === record.role);
+          checkbox.addEventListener('change', function() {
+            if (checkbox.checked) selection.add(id); else selection.delete(id);
+            if (setRole) setRole(record, checkbox.checked);
+            renderPerfList();
+            renderProposePeople();
+            renderProposeSelected();
+          });
+          row.append(checkbox, document.createTextNode(label(record)));
+          block.appendChild(row);
+        });
+        parent.appendChild(block);
+      }
+      addChoices(section, '수행실적', perf.slice(0,8), m => perfKeyOf(m.record),
+        m => m.record.taskName + ' · ' + (m.record.year || '연도 미기재') + (m.hits.length ? ' · ' + m.hits.join(', ') : ''), selectedPerf);
+      addChoices(section, '참여인력', people.slice(0,8), p => p.name,
+        p => p.name + ' · ' + (p.career || '경력 미기재') + (result.requirement ? (p.meets ? ' · 경력 충족' : ' · 경력 확인 필요') : ''), selectedHR);
+      if (!people.length) return;
+      const team = document.createElement('div');
+      addAction(section,'btn-primary','AI 수행조직도·명부 추천',function() {
+        team.textContent = '역할과 보고 체계를 검토하는 중…';
+        google.script.run.withSuccessHandler(function(roles) {
+          if (!section.isConnected) return;
+          team.replaceChildren();
+          if (!roles.length) team.textContent = '검토할 역할을 추천받지 못했습니다.';
+          addChoices(team, '수행조직도·명부 초안', roles, r => people[r.id].name,
+            r => people[r.id].name + ' · ' + r.role + (r.reportsTo ? ' · 보고 대상 ' + r.reportsTo : '') + ' · ' + r.reason, selectedHR, function(role, checked) {
+              const name = people[role.id].name;
+              if (checked) suggestedRoles.set(name, role.role); else suggestedRoles.delete(name);
+            });
+        }).withFailureHandler(function(error) {
+          if (section.isConnected) team.textContent = error.message;
+        }).recommendRfpTeam(text, people.slice(0,30));
+      });
+      section.appendChild(team);
+    }).withFailureHandler(function(error) {
+      if (section.isConnected) section.querySelector('p').textContent = error.message;
+    }).getRfpRecommendations(name, text, proposeBid.name);
+  }
+
   /** 올린 문서를 읽어 서식 목차와 참가자격을 뽑는다 (사용자가 누를 때만) */
   function readDocs() {
+    clearTimeout(rfpReadTimer);
     if (!uploadedDocs.length) return toast('먼저 문서를 올려주세요.');
     const gen = proposeGen;
-    const status = document.getElementById('rfp-status');
-    const saved = status.innerHTML;
+    const seq = ++rfpReadSequence;
+    const docs = uploadedDocs.slice();
+    const review = buildRfpReview(docs);
+    const status = document.createElement('p');
+    review.prepend(status);
     status.className = 'checklist warn';
     status.innerHTML = '<span class="check-icon warn">…</span>' +
       '<span>올린 문서를 읽는 중… 문서가 크면 1분 정도 걸립니다.</span>';
 
     google.script.run
       .withSuccessHandler(function (out) {
-        if (gen !== proposeGen) return;
-        renderUploadList();
+        if (gen !== proposeGen || seq !== rfpReadSequence) return;
+        status.remove();
         rfpBodyText = out.bodyText || '';
         rfpForms = out.forms || [];
         rfpQualifications = out.quals || [];
-        toast((out.read || []).join(' · '));
+        if (rfpBodyText) renderRfpSuggestions(review, out.bodySource || docs[docs.length-1].name, rfpBodyText);
+        else status.textContent = (out.read || []).join(' · ');
         renderQualifications(rfpQualifications);
         renderFormIndex({ forms: rfpForms, tables: [], summary: {
           fillable: rfpForms.filter(function (f) { return f.fillable; }).length
         } });
       })
       .withFailureHandler(function (err) {
-        if (gen !== proposeGen) return;
-        status.innerHTML = saved;
+        if (gen !== proposeGen || seq !== rfpReadSequence) return;
+        status.textContent = '문서를 읽지 못했습니다.';
         toast(String(err.message || err).split(String.fromCharCode(10))[0]);
       })
-      .readDocsFromUploads({ files: uploadedDocs.map(toPayload) });
+      .readDocsFromUploads({ files: docs.map(toPayload) });
   }
 
   function toPayload(u) {
@@ -1572,7 +1721,9 @@
 
       logUpload(file.name, 'busy', '읽는 중…');
       const reader = new FileReader();
+      const gen = proposeGen;
       reader.onload = function () {
+        if (gen !== proposeGen) return;
         // 파일은 브라우저 메모리에만 둔다. 드라이브에 저장하지 않는다.
         const ext = file.name.toLowerCase().replace(/^.*\./, '');
         uploadedDocs = uploadedDocs.filter(function (u) { return u.name !== file.name; });
@@ -1586,6 +1737,7 @@
           conversion: file.conversionInfo || null,
           dataBase64: String(reader.result).split(',')[1] || ''
         });
+        scheduleRfpRead();
         logUpload(file.name, 'ok', file.conversionInfo ? '변환·검증 완료' : '준비됨');
         renderUploadList();
         renderProposeSelected();
@@ -1787,7 +1939,8 @@
   }
 
   function currentSelection() {
-    return { perfKeys: Array.from(selectedPerf), hrNames: Array.from(selectedHR) };
+    return { perfKeys: Array.from(selectedPerf), hrNames: Array.from(selectedHR),
+      hrRoles: Object.fromEntries(Array.from(suggestedRoles).filter(([name]) => selectedHR.has(name))) };
   }
 
   function clearGenOutput() {
@@ -2077,7 +2230,7 @@
 
   const FILL_FIELD_LABELS = { _index: '연번', name: '성명', dept: '소속', position: '직위', edu: '최종학력', eduSchool: '학교', eduMajor: '전공', eduDegree: '학위', career: '경력', joinDate: '입사일', taskName: '과업명', org: '발주처', amount: '계약금액', period: '수행기간', contractDate: '계약일', desc: '개요' };
   function fillFieldLabel(field) {
-    if (field === '_role') return '담당업무 (데이터 원본 없음 — 직접 기입)';
+    if (field === '_role') return '담당업무 (선택한 추천 역할)';
     if (field === 'birthDate') return '생년월일 (정책상 채우지 않음)';
     return FILL_FIELD_LABELS[field] || field;
   }
@@ -3078,6 +3231,13 @@
     grid.querySelectorAll('[data-rfp-example]').forEach(function (button) {
       button.addEventListener('click', function () {
         const key = button.getAttribute('data-rfp-example');
+        const gen = proposeGen;
+        const cached = exampleFiles.get(key);
+        if (cached) {
+          handleFiles([cached]);
+          status.textContent = cached.name + '을(를) 열었습니다.';
+          return;
+        }
         const action = button.querySelector('b');
         button.disabled = true;
         action.textContent = 'Drive에서 불러오는 중…';
@@ -3092,6 +3252,8 @@
               return;
             }
             const file = base64ToFile(result.dataBase64, result.name, result.mimeType || 'application/octet-stream');
+            exampleFiles.set(key, file);
+            if (gen !== proposeGen) return;
             handleFiles([file]);
             status.textContent = result.name + '을(를) 업로드 목록에 추가했습니다.';
             toast(/\.hwp$/i.test(result.name) ? '예시를 추가했습니다. HWP를 브라우저에서 HWPX로 변환합니다.' : '예시를 업로드 목록에 추가했습니다.');

@@ -261,13 +261,13 @@ function readDocsFromUploads(payload) {
   if (!files.length) throw new Error('올린 문서가 없습니다.');
 
   var rfp = null, forms = [], quals = [], seen = {}, read = [];
-  var bodyText = '';
+  var bodyText = '', bodySource = '';
 
   files.forEach(function (item) {
     var name = String(item.name || '');
     try {
       var blob = blobFromUpload_(item);
-      var text = /\.pdf$/i.test(name) ? pdfBlobToText_(blob) : hwpxBlobToText_(blob);
+      var text = /\.pdf$/i.test(name) ? pdfBlobToText_(blob) : hwpxBlobToText_(blob, true);
       var idx = extractFormIndex_(text);
 
       extractQualifications_(text).forEach(function (q) {
@@ -279,8 +279,8 @@ function readDocsFromUploads(payload) {
       });
 
       if (idx.length > forms.length) { rfp = name; forms = idx; }
-      // 가장 긴 본문을 제안서 기획 재료로 남긴다
-      if (text && text.length > bodyText.length) bodyText = text;
+      // 마지막으로 읽힌 문서를 추천과 기획의 기준으로 쓴다
+      if (text && text.trim()) { bodyText = text; bodySource = name; }
       read.push(name + ' (서식 ' + idx.length + '건)');
     } catch (e) {
       read.push(name + ' — ' + String(e.message || e).split('\n')[0]);
@@ -294,6 +294,7 @@ function readDocsFromUploads(payload) {
     quals: quals.sort(function (a, b) { return (b.numeric ? 1 : 0) - (a.numeric ? 1 : 0); }),
     read: read,
     // 제안서 기획에 쓸 본문. 리 토스 비용이 여기서 정해지므로 잘라서 보낸다
+    bodySource: bodySource,
     bodyText: bodyText.slice(0, 20000)
   }));
 }
@@ -324,7 +325,7 @@ function fillCore_(payload, previewOnly) {
 
   var demo = payload.demoRows || null;
   var perfRows = demo ? demo.perf : pickPerfRows_(payload.selection && payload.selection.perfKeys);
-  var hrRows = demo ? demo.hr : pickHrRows_(payload.selection && payload.selection.hrNames);
+  var hrRows = demo ? demo.hr : pickHrRows_(payload.selection && payload.selection.hrNames, payload.selection && payload.selection.hrRoles);
   var company = demo ? demo.company : getCompanyInfo();
   var bidCtx = demo ? demo.bid : buildBidContext_(payload.bidNo, payload.bidOrd);
 
@@ -402,14 +403,17 @@ function buildBidContext_(bidNo, bidOrd) {
 }
 
 /** hwpx blob → 본문 텍스트 (글자는 <hp:t> 안에만 있다) */
-function hwpxBlobToText_(blob) {
+function hwpxBlobToText_(blob, paragraphBreaks) {
   var parts = Utilities.unzip(blob.setContentType('application/zip'));
   var texts = [];
   parts.forEach(function (b) {
     if (!HWPX_SECTION_RE.test(b.getName())) return;
     var xml = b.getDataAsString('UTF-8');
-    var re = /<hp:t>([\s\S]*?)<\/hp:t>/g, m;
-    while ((m = re.exec(xml)) !== null) texts.push(unescapeXml_(m[1]));
+    var re = /<hp:t(?:\s[^>]*)?>([\s\S]*?)<\/hp:t>|<\/hp:p>/g, m;
+    while ((m = re.exec(xml)) !== null) {
+      if (m[1] !== undefined) texts.push(unescapeXml_(m[1]));
+      else if (paragraphBreaks) texts.push('\n');
+    }
   });
   return texts.join(' ');
 }
@@ -878,7 +882,7 @@ function pickPerfRows_(keys) {
     });
 }
 
-function pickHrRows_(names) {
+function pickHrRows_(names, roles) {
   if (!names || !names.length) return [];
   var want = {};
   names.forEach(function (n) { want[n] = true; });
@@ -888,6 +892,7 @@ function pickHrRows_(names) {
     .map(function (r) {
       return {
         name: r.name || '',
+        _role: roles && Object.prototype.hasOwnProperty.call(roles, r.name) ? String(roles[r.name] || '').slice(0,100) : '',
         dept: r.dept || '',
         position: r.position || '',
         birthDate: r.birthDate || '',

@@ -19,8 +19,8 @@ var RFP_DRIVE_EXAMPLES = {
 function getDriveProposalExample(key) {
   key = String(key || '');
   var item = RFP_DRIVE_EXAMPLES[key];
-  if (!item) throw new Error('목록에 있는 예시 파일만 불러올 수 있습니다.');
-  var url = 'https://drive.google.com/uc?export=download&id=' + encodeURIComponent(item.id);
+  if (!Object.prototype.hasOwnProperty.call(RFP_DRIVE_EXAMPLES, key)) throw new Error('목록에 있는 예시 파일만 불러올 수 있습니다.');
+  var url = 'https://drive.usercontent.google.com/download?export=download&confirm=t&id=' + encodeURIComponent(item.id);
   var response = UrlFetchApp.fetch(url, { followRedirects: true, muteHttpExceptions: true });
   var status = response.getResponseCode();
   if (status !== 200) throw new Error('Drive 예시 파일을 가져오지 못했습니다 (HTTP ' + status + ').');
